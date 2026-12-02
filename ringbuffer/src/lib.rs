@@ -18,7 +18,9 @@ pub struct Queue<const N: usize, T> {
     /// Index for "front of the line".
     front: Index,
 }
-unsafe impl<const N: usize, T: Send> Send for Queue<N, T> {}
+// SAFETY: 
+// - The only public methods on Queue that are not `&mut self` are `is_full()` and `is_empty()`. Those methods only access atomics so they can be shared freely.
+// - The only other means of accessing a non-mut Queue reference through the public API is through `Producer` and `Consumer`. `Producer` and `Consumer` cannot access the same data concurrently.
 unsafe impl<const N: usize, T: Send> Sync for Queue<N, T> {}
 
 /// Private helpers for incrementing the front/back indexes.
@@ -90,7 +92,7 @@ impl<const N: usize, T> Queue<N, T> {
     /// The caller must ensure this is never called concurrently from multiple threads.
     unsafe fn add_(&self, data: T) -> AddResult<T> {
         // Check for "queue full" case.
-        if self.is_full() { return AddResult::QueueFull(data); }
+        if self.size.load(Ordering::Acquire) >= N { return AddResult::QueueFull(data); }
 
         unsafe { self.data[self.back.load(Ordering::Acquire)].get().cast::<T>().write(data) };
         self.increment_back_();
@@ -105,7 +107,7 @@ impl<const N: usize, T> Queue<N, T> {
     /// The caller must ensure this is never called concurrently from multiple threads.
     unsafe fn get_(&self) -> GetResult<T> {
         // Check for "queue empty" case.
-        if self.is_empty() { return GetResult::QueueEmpty; }
+        if self.size.load(Ordering::Acquire) <= 0 { return GetResult::QueueEmpty; }
 
         let data = unsafe { self.data[self.front.load(Ordering::Acquire)].get().cast::<T>().read() };
         self.increment_front_();
@@ -124,12 +126,6 @@ impl<const N: usize, T> Queue<N, T> {
             front: Index::new(0),
         }
     }
-
-    /// Checks if the queue is empty.
-    pub fn is_empty(&self) -> bool { self.size.load(Ordering::Acquire) <= 0 }
-
-    /// Checks if the queue is full.
-    pub fn is_full(&self) -> bool { self.size.load(Ordering::Acquire) >= N }
     
     /// Adds `data` to the back of the line.
     pub fn add(&mut self, data: T) -> AddResult<T> {
@@ -188,14 +184,7 @@ impl<'q, const N: usize, T> Producer<'q, N, T> {
         //   does not call `queue.add_()`.
         unsafe { self.queue.add_(data) } 
     }
-
-    /// Checks if the queue is empty.
-    pub fn is_empty(&self) -> bool { self.queue.is_empty() }
-
-    /// Checks if the queue is full.
-    pub fn is_full(&self) -> bool { self.queue.is_full() }
 }
-unsafe impl<'q, const N: usize, T: Send> Send for Producer<'q, N, T> {}
 
 /// "Consumer" part of a [`Queue`]. Can be obtained using [`Queue::split`].
 /// 
@@ -215,14 +204,7 @@ impl<'q, const N: usize, T> Consumer<'q, N, T> {
         //   does not call `queue.get_()`.
         unsafe { self.queue.get_() } 
     }
-
-    /// Checks if the queue is empty.
-    pub fn is_empty(&self) -> bool { self.queue.is_empty() }
-
-    /// Checks if the queue is full.
-    pub fn is_full(&self) -> bool { self.queue.is_full() }
 }
-unsafe impl<'q, const N: usize, T: Send> Send for Consumer<'q, N, T> {}
 
 pub mod traits {
     use super::Producer as P;
@@ -230,32 +212,17 @@ pub mod traits {
     use super::Queue as Q;
     use super::{AddResult, GetResult};
 
-    pub trait SizeCheckable {
-        /// Checks if the queue is empty.
-        fn is_empty(&self) -> bool;
-        /// Checks if the queue is full.
-        fn is_full(&self) -> bool;
-    }
-
-    pub trait Producer<T = u8> : SizeCheckable {
+    pub trait Producer<T = u8> {
         /// Adds `data` to the back of the line.
         fn add(&mut self, data: T) -> AddResult<T>;
-    }
-    impl <'q, const N: usize, T> SizeCheckable for P<'q, N, T> {
-        fn is_empty(&self) -> bool { P::is_empty(self) }
-        fn is_full(&self) -> bool { P::is_full(self) }
     }
     impl<'q, const N: usize, T: Send> Producer<T> for P<'q, N, T> {
         fn add(&mut self, data: T) -> AddResult<T> { P::add(self, data) }
     }
 
-    pub trait Consumer<T = u8> : SizeCheckable {
+    pub trait Consumer<T = u8> {
         /// Gets the data at the front of the line.
         fn get(&mut self) -> GetResult<T>;
-    }
-    impl <'q, const N: usize, T> SizeCheckable for C<'q, N, T> {
-        fn is_empty(&self) -> bool { C::is_empty(self) }
-        fn is_full(&self) -> bool { C::is_full(self) }
     }
     impl<'q, const N: usize, T: Send> Consumer<T> for C<'q, N, T> {
         fn get(&mut self) -> GetResult<T> { C::get(self) }
@@ -266,9 +233,5 @@ pub mod traits {
     }
     impl<const N: usize, T: Send> Consumer<T> for Q<N, T> {
         fn get(&mut self) -> GetResult<T> { Q::get(self) }
-    }
-    impl <const N: usize, T> SizeCheckable for Q<N, T> {
-        fn is_empty(&self) -> bool { Q::is_empty(self) }
-        fn is_full(&self) -> bool { Q::is_full(self) }
     }
 }
