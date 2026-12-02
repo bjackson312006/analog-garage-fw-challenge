@@ -32,32 +32,86 @@ impl<const N: usize, T> Queue<N, T> {
     fn increment_front_(&self) { Self::increment_(&self.front) }
 }
 
+impl<const N: usize, T> Drop for Queue<N, T> {
+    fn drop(&mut self) {
+        use GetResult::Success;
+        while let Success(value) = self.get() {
+            drop(value);
+        }
+    }
+}
+
+pub enum AddResult<T> {
+    /// The queue was full, so the data was not successfully added.
+    /// The inner `T` contains the original `data` passed in by the caller. This is so you can re-try later.
+    QueueFull(T),
+    /// `data` was successfully added to the back of the queue.
+    Success,
+}
+impl<T> AddResult<T> {
+    /// Consumes this `AddResult` and panics if it is not `AddResult::Success`.
+    /// 
+    /// ### Panics
+    /// If `self` is not `AddResult::Success`.
+    pub fn unwrap(self) { 
+        match self {
+            Self::QueueFull(_) => panic!("called `AddResult::unwrap()` on a `QueueFull` value"),
+            Self::Success => (),
+        }
+    }
+}
+
+pub enum GetResult<T> {
+    /// The queue was empty, so no data could be retrieved.
+    QueueEmpty,
+    /// The element at the front of the queue was successfully retrieved, and is stored in the inner `T`.
+    Success(T),
+}
+impl<T> GetResult<T> {
+    /// Consumes this `GetResult` and panics if it is not `GetResult::Success(T)`.
+    /// 
+    /// If this is `GetResult::Success(T)`, this will return `T`.
+    /// 
+    /// ### Panics
+    /// If `self` is not `GetResult::Success(T)`.
+    pub fn unwrap(self) -> T { 
+        match self {
+            Self::QueueEmpty => panic!("called `GetResult::unwrap()` on a `QueueEmpty` value"),
+            Self::Success(t) => t,
+        }
+    }
+}
+
 /// Private `unsafe` impls.
 impl<const N: usize, T> Queue<N, T> {
+    /// Adds `data` to the back of the line.
+    /// 
     /// ### Safety
     /// The caller must ensure this is never called concurrently from multiple threads.
-    unsafe fn add_(&self, data: T) -> Result<(), T> {
+    unsafe fn add_(&self, data: T) -> AddResult<T> {
         // Check for "queue full" case.
-        if self.is_full() { return Err(data); }
+        if self.is_full() { return AddResult::QueueFull(data); }
 
         unsafe { self.data[self.back.load(Ordering::Acquire)].get().cast::<T>().write(data) };
         self.increment_back_();
         self.size.fetch_add(1, Ordering::Release);
 
-        Ok(())
+        AddResult::Success
     }
 
+    /// Gets element from the front of the line.
+    /// 
     /// ### Safety
     /// The caller must ensure this is never called concurrently from multiple threads.
-    unsafe fn get_(&self) -> Result<T, ()> {
+    unsafe fn get_(&self) -> GetResult<T> {
         // Check for "queue empty" case.
-        if self.is_empty() { return Err(()); }
+        if self.is_empty() { return GetResult::QueueEmpty; }
 
         let data = unsafe { self.data[self.front.load(Ordering::Acquire)].get().cast::<T>().read() };
         self.increment_front_();
         self.size.fetch_sub(1, Ordering::Release);
 
-        Ok(data)
+        GetResult::Success(data)
     }
 }
 
@@ -78,13 +132,13 @@ impl<const N: usize, T> Queue<N, T> {
     pub fn is_full(&self) -> bool { self.size.load(Ordering::Acquire) >= N }
     
     /// Adds `data` to the back of the line.
-    pub fn add(&mut self, data: T) -> Result<(), T> {
+    pub fn add(&mut self, data: T) -> AddResult<T> {
         // SAFETY: This is not called concurrently from multiple threads
         unsafe { self.add_(data) }
     }
 
     /// Gets the data at the front of the line.
-    pub fn get(&mut self) -> Result<T, ()> {
+    pub fn get(&mut self) -> GetResult<T> {
         // SAFETY: This is not called concurrently from multiple threads because of `&mut self`.
         unsafe { self.get_() }
     }
@@ -95,7 +149,7 @@ impl<const N: usize, T> Queue<N, T> {
     pub const fn split<'q>(&'q mut self) -> (Producer<'q, N, T>, Consumer<'q, N, T>) { (Producer{queue: self}, Consumer{queue: self}) }
 }
 
-impl<const N: usize, T> Queue<N, T> {
+impl<const N: usize, T: core::fmt::Display> Queue<N, T> {
     fn iter_(&mut self) -> impl Iterator<Item = &T> {
         let mut curr = self.front.load(Ordering::Relaxed);
         let end = self.back.load(Ordering::Relaxed);
@@ -107,9 +161,7 @@ impl<const N: usize, T> Queue<N, T> {
             Some(item)
         })
     }
-}
 
-impl<const N: usize, T: core::fmt::Display> Queue<N, T> {
     pub fn print(&mut self) {
         for element in self.iter_() {
             print!("{e},", e = *element);
@@ -126,7 +178,7 @@ impl<const N: usize, T: core::fmt::Display> Queue<N, T> {
 pub struct Producer<'q, const N: usize, T> { queue: &'q Queue<N, T> }
 impl<'q, const N: usize, T> Producer<'q, N, T> {
     /// Adds `data` to the back of the line.
-    pub fn add(&mut self, data: T) -> Result<(), T> {
+    pub fn add(&mut self, data: T) -> AddResult<T> {
         // SAFETY: This is not called concurrently from multiple threads, for the following reasons:
         // - This call uses `&mut self`, so it is protected against concurrent calls from the same `Producer` instance.
         // - Access to the parent `Queue` instance is not allowed while this `Producer` instance exists, because `Queue::split()` uses `&mut self`.
@@ -153,7 +205,7 @@ unsafe impl<'q, const N: usize, T: Send> Send for Producer<'q, N, T> {}
 pub struct Consumer<'q, const N: usize, T> { queue: &'q Queue<N, T> }
 impl<'q, const N: usize, T> Consumer<'q, N, T> {
     /// Gets the data at the front of the line.
-    pub fn get(&mut self) -> Result<T, ()> { 
+    pub fn get(&mut self) -> GetResult<T> { 
         // SAFETY: This is not called concurrently from multiple threads, for the following reasons:
         // - This call uses `&mut self`, so it is protected against concurrent calls from the same `Consumer` instance.
         // - Access to the parent `Queue` instance is not allowed while this `Consumer` instance exists, because `Queue::split()` uses `&mut self`.
@@ -176,6 +228,7 @@ pub mod traits {
     use super::Producer as P;
     use super::Consumer as C;
     use super::Queue as Q;
+    use super::{AddResult, GetResult};
 
     pub trait SizeCheckable {
         /// Checks if the queue is empty.
@@ -186,33 +239,33 @@ pub mod traits {
 
     pub trait Producer<T = u8> : SizeCheckable {
         /// Adds `data` to the back of the line.
-        fn add(&mut self, data: T) -> Result<(), T>;
+        fn add(&mut self, data: T) -> AddResult<T>;
     }
     impl <'q, const N: usize, T> SizeCheckable for P<'q, N, T> {
         fn is_empty(&self) -> bool { P::is_empty(self) }
         fn is_full(&self) -> bool { P::is_full(self) }
     }
     impl<'q, const N: usize, T: Send> Producer<T> for P<'q, N, T> {
-        fn add(&mut self, data: T) -> Result<(), T> { P::add(self, data) }
+        fn add(&mut self, data: T) -> AddResult<T> { P::add(self, data) }
     }
 
     pub trait Consumer<T = u8> : SizeCheckable {
         /// Gets the data at the front of the line.
-        fn get(&mut self) -> Result<T, ()>;
+        fn get(&mut self) -> GetResult<T>;
     }
     impl <'q, const N: usize, T> SizeCheckable for C<'q, N, T> {
         fn is_empty(&self) -> bool { C::is_empty(self) }
         fn is_full(&self) -> bool { C::is_full(self) }
     }
     impl<'q, const N: usize, T: Send> Consumer<T> for C<'q, N, T> {
-        fn get(&mut self) -> Result<T, ()> { C::get(self) }
+        fn get(&mut self) -> GetResult<T> { C::get(self) }
     }
 
     impl<const N: usize, T: Send> Producer<T> for Q<N, T> {
-        fn add(&mut self, data: T) -> Result<(), T> { Q::add(self, data) }
+        fn add(&mut self, data: T) -> AddResult<T> { Q::add(self, data) }
     }
     impl<const N: usize, T: Send> Consumer<T> for Q<N, T> {
-        fn get(&mut self) -> Result<T, ()> { Q::get(self) }
+        fn get(&mut self) -> GetResult<T> { Q::get(self) }
     }
     impl <const N: usize, T> SizeCheckable for Q<N, T> {
         fn is_empty(&self) -> bool { Q::is_empty(self) }
