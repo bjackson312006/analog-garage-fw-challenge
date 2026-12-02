@@ -94,6 +94,10 @@ impl<const N: usize, T> Queue<N, T> {
         // Check for "queue full" case.
         if self.size.load(Ordering::Acquire) >= N { return AddResult::QueueFull(data); }
 
+        // SAFETY:
+        // - The caller contract lets us assume this is never called concurrently from multiple threads.
+        // - The size check above confirms that the slot at `back` can be written to.
+        // - The data write is placed before the atomic `back` and `size` increments so the new element is not "published" to the consumer side until everything is set in stone. 
         unsafe { self.data[self.back.load(Ordering::Acquire)].get().cast::<T>().write(data) };
         self.increment_back_();
         self.size.fetch_add(1, Ordering::Release);
@@ -109,6 +113,10 @@ impl<const N: usize, T> Queue<N, T> {
         // Check for "queue empty" case.
         if self.size.load(Ordering::Acquire) <= 0 { return GetResult::QueueEmpty; }
 
+        // SAFETY:
+        // - The caller contract lets us assume this is never called concurrently from multiple threads.
+        // - The size check above confirms that the slot at `front` can be read from.
+        // - The data read is placed before the atomic `front` and `size` increments/decrements so the producer side will not attempt to write over it until we have made our read. 
         let data = unsafe { self.data[self.front.load(Ordering::Acquire)].get().cast::<T>().read() };
         self.increment_front_();
         self.size.fetch_sub(1, Ordering::Release);
