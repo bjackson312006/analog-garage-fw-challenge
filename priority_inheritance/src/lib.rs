@@ -51,6 +51,10 @@ impl<T> Mutex<T> {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Allows the current thread to attempt to acquire the mutex lock. This thread will sleep until the lock is acquired.
+    /// 
+    /// ### Panics
+    /// If this thread already holds the mutex lock. Re-entrancy is not allowed.
     pub fn lock(&self) -> Result<MutexGaurd<'_, T>, std::io::Error> {
         let me = Thread::from_calling();
         let my_priority = me.get_priority()?;
@@ -90,6 +94,9 @@ impl<T> Mutex<T> {
         }
     }
 
+    /// Unlocks this mutex.
+    /// 
+    /// This fn is private because it is only meant to be invoked by `Drop` on the mutexgaurd.
     fn unlock(&self) {
         let (previous_lock_holder, thread_to_wake) = {
             let mut state = self.state();
