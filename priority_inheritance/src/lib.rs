@@ -1,11 +1,11 @@
-mod thread;
+pub mod thread;
 
 use std::{
     cell::UnsafeCell,
     marker::PhantomData,
     ops::{Deref, DerefMut},
 };
-use thread::Thread;
+use thread::{Thread, CallingThread};
 
 /// Thread currently holding mutex lock.
 struct LockHolder {
@@ -82,7 +82,7 @@ impl<T> Mutex<T> {
 
         // Sleep thread until we get ownership.
         loop {
-            Thread::sleep();
+            CallingThread::sleep();
             let state = self.state();
             if state.lock_holder.as_ref().is_some_and(|other| other.thread == me) {
                 return Ok(MutexGaurd::new(self))
